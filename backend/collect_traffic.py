@@ -1,6 +1,7 @@
 
 import os
 import time
+import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -10,8 +11,27 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# ==============================
+# CONFIGURATION
+# ==============================
+
 TOMTOM_API_KEY = os.getenv("TOMTOM_API_KEY")
 
+DB_CONFIG = {
+    "host": os.getenv("DB_HOST"),
+    "port": os.getenv("DB_PORT"),
+    "dbname": os.getenv("DB_NAME"),
+    "user": os.getenv("DB_USER"),
+    "password": os.getenv("DB_PASSWORD"),
+}
+
+TOMTOM_URL = (
+    "https://api.tomtom.com/traffic/services/"
+    "4/flowSegmentData/absolute/10/json"
+)
+
+INTERVAL = 900  # 15 minutes
+TIMEZONE = ZoneInfo("Asia/Jakarta")
 
 LOCATIONS = [
     {
@@ -24,10 +44,15 @@ LOCATIONS = [
         "latitude": 1.0681798721393116,
         "longitude": 104.02307316689026,
     },
-        {
-        "name": "Pintu 1Batamindo",
+    {
+        "name": "Pintu 1 Batamindo",
         "latitude": 1.0676101202959312,
         "longitude": 104.02272524396386,
+    },
+    {
+        "name": "Bundaran Barelang",
+        "latitude": 1.0380063535293802,
+        "longitude": 103.99739200700849,
     },
     {
         "name": "Bukit Daeng",
@@ -41,101 +66,203 @@ LOCATIONS = [
     },
 ]
 
-TOMTOM_URL = (
-    "https://api.tomtom.com/traffic/services/"
-    "4/flowSegmentData/absolute/10/json"
+# ==============================
+# LOGGING
+# ==============================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
-INTERVAL = 900  # 15 menit
+
+# ==============================
+# FETCH TOMTOM DATA
+# ==============================
+
+def fetch_traffic(session, location):
+
+    params = {
+        "key": TOMTOM_API_KEY,
+        "point": (
+            f"{location['latitude']},"
+            f"{location['longitude']}"
+        ),
+    }
+
+    response = session.get(
+        TOMTOM_URL,
+        params=params,
+        timeout=20,
+    )
+
+    response.raise_for_status()
+
+    data = response.json().get("flowSegmentData")
+
+    if not isinstance(data, dict):
+        raise ValueError("flowSegmentData tidak ditemukan")
+
+    required_fields = [
+        "currentSpeed",
+        "freeFlowSpeed",
+        "currentTravelTime",
+        "freeFlowTravelTime",
+        "confidence",
+        "roadClosure",
+    ]
+
+    missing = [
+        field for field in required_fields
+        if field not in data or data[field] is None
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Data tidak lengkap: {missing}"
+        )
+
+    if data["freeFlowSpeed"] <= 0:
+        raise ValueError("freeFlowSpeed tidak valid")
+
+    return data
+
+
+# ==============================
+# SAVE TO POSTGRESQL
+# ==============================
+
+def save_traffic(cursor, location, data, timestamp):
+
+    cursor.execute(
+        """
+        INSERT INTO traffic_observations (
+            timestamp,
+            location,
+            latitude,
+            longitude,
+            current_speed,
+            free_flow_speed,
+            current_travel_time,
+            free_flow_travel_time,
+            confidence,
+            road_closure
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            timestamp,
+            location["name"],
+            location["latitude"],
+            location["longitude"],
+            data["currentSpeed"],
+            data["freeFlowSpeed"],
+            data["currentTravelTime"],
+            data["freeFlowTravelTime"],
+            data["confidence"],
+            data["roadClosure"],
+        ),
+    )
+
+
+# ==============================
+# COLLECT TRAFFIC
+# ==============================
 
 def collect_traffic():
+
     if not TOMTOM_API_KEY:
-        print("TOMTOM_API_KEY belum tersedia di .env")
+        logging.error("TOMTOM_API_KEY tidak ditemukan")
         return
 
-    for location in LOCATIONS:
-        name = location["name"]
-        latitude = location["latitude"]
-        longitude = location["longitude"]
+    collected = 0
+    failed = 0
 
-        print(f"\nMengambil data: {name}")
+    timestamp = datetime.now(TIMEZONE).replace(
+        tzinfo=None
+    )
 
-        params = {
-            "key": TOMTOM_API_KEY,
-            "point": f"{latitude},{longitude}",
-        }
+    try:
+        with psycopg2.connect(**DB_CONFIG) as conn:
 
-        try:
-            response = requests.get(
-                TOMTOM_URL,
-                params=params,
-                timeout=20
-            )
-            response.raise_for_status()
+            with conn.cursor() as cursor:
 
-            result = response.json()["flowSegmentData"]
+                with requests.Session() as session:
 
-            timestamp = datetime.now(
-                ZoneInfo("Asia/Jakarta")
-            ).replace(tzinfo=None)
+                    for location in LOCATIONS:
 
-            with psycopg2.connect(
-                host=os.getenv("DB_HOST"),
-                port=os.getenv("DB_PORT"),
-                dbname=os.getenv("DB_NAME"),
-                user=os.getenv("DB_USER"),
-                password=os.getenv("DB_PASSWORD"),
-            ) as conn:
+                        name = location["name"]
 
-                with conn.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        INSERT INTO traffic_observations (
-                            timestamp,
-                            location,
-                            latitude,
-                            longitude,
-                            current_speed,
-                            free_flow_speed,
-                            current_travel_time,
-                            free_flow_travel_time,
-                            confidence,
-                            road_closure
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        (
-                            timestamp,
-                            name,
-                            latitude,
-                            longitude,
-                            result.get("currentSpeed"),
-                            result.get("freeFlowSpeed"),
-                            result.get("currentTravelTime"),
-                            result.get("freeFlowTravelTime"),
-                            result.get("confidence"),
-                            result.get("roadClosure"),
-                        )
-                    )
+                        try:
+                            logging.info(
+                                f"Mengambil data: {name}"
+                            )
 
-            print("Data berhasil disimpan!")
-            print(f"Waktu: {timestamp}")
-            print(f"Lokasi: {name}")
-            print(f"Kecepatan: {result.get('currentSpeed')} km/jam")
-            print(f"Kecepatan normal: {result.get('freeFlowSpeed')} km/jam")
-            print(f"Confidence: {result.get('confidence')}")
+                            data = fetch_traffic(
+                                session,
+                                location
+                            )
 
-        except requests.RequestException as error:
-            print(f"Gagal mengambil data {name}: {error}")
+                            save_traffic(
+                                cursor,
+                                location,
+                                data,
+                                timestamp
+                            )
 
-        except (psycopg2.Error, KeyError, ValueError) as error:
-            print(f"Gagal memproses atau menyimpan data {name}: {error}")
+                            collected += 1
+
+                            logging.info(
+                                f"Berhasil: {name} | "
+                                f"Speed: {data['currentSpeed']} km/h | "
+                                f"Free flow: {data['freeFlowSpeed']} km/h"
+                            )
+
+                        except requests.RequestException as error:
+                            failed += 1
+                            logging.error(
+                                f"API gagal ({name}): {error}"
+                            )
+
+                        except (ValueError, KeyError) as error:
+                            failed += 1
+                            logging.error(
+                                f"Data tidak valid ({name}): {error}"
+                            )
+
+        logging.info(
+            f"Siklus selesai | Berhasil: {collected} | "
+            f"Gagal: {failed}"
+        )
+
+    except psycopg2.Error as error:
+        logging.exception(
+            f"Database error: {error}"
+        )
+
+
+# ==============================
+# MAIN LOOP
+# ==============================
 
 if __name__ == "__main__":
-    print("TRAXI Traffic Collector dimulai.")
-    print("Interval pengambilan data: 15 menit.")
+
+    logging.info("TRAXI Traffic Collector started")
+    logging.info("Collection interval: 15 minutes")
 
     while True:
+
+        cycle_start = time.monotonic()
+
         collect_traffic()
-        print("Menunggu 15 menit untuk pengambilan berikutnya...")
-        time.sleep(INTERVAL)
+
+        elapsed = time.monotonic() - cycle_start
+
+        sleep_time = max(0, INTERVAL - elapsed)
+
+        logging.info(
+            f"Menunggu {sleep_time:.0f} detik "
+            "untuk siklus berikutnya"
+        )
+
+        time.sleep(sleep_time)
